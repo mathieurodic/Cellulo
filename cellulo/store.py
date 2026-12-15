@@ -1,9 +1,9 @@
-"""Stockage des réglages et des projets dans les dossiers XDG standard.
+"""Settings and project storage in the standard XDG folders.
 
-- réglages généraux : ``~/.config/cellulo/settings.json``
-- projets (grilles de chaque page, fps…) : ``~/.local/share/cellulo/projects/<clé>.json``
-  La clé est calculée à partir des fichiers d'entrée (chemin, taille, date) :
-  rouvrir les mêmes scans retrouve automatiquement les grilles déjà calées.
+- general settings: ``~/.config/cellulo/settings.json``
+- projects (grid of each page, fps, ...): ``~/.local/share/cellulo/projects/<key>.json``
+  The key is computed from the input files (path, size, date): reopening the same
+  scans automatically restores the grids that were already aligned.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ def _write(path: Path, data: dict) -> None:
             json.dump(data, f, indent=1, ensure_ascii=False)
         os.replace(tmp, path)
     except OSError:
-        pass  # un réglage perdu ne doit jamais faire planter l'application
+        pass  # a lost setting must never crash the application
 
 
 def load_settings() -> dict:

@@ -4,14 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cellulo"
-version = "0.1.0"
-description = "A back-and-forth process between an animation and a printable checkerboard pattern (coloring by hand, rescanning, and recreating the animation)"
+version = "0.2.0"
+description = "Round trip between an animation and a printable grid sheet: print, color by hand, re-scan, get the animation back"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "PySide6-Essentials>=6.5",
     "PyMuPDF>=1.24",
     "Pillow>=10",
+    "numpy>=1.24",
 ]
 
 [project.scripts]

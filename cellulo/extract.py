@@ -1,33 +1,40 @@
-"""Scans d'un damier -> images de l'animation."""
+"""Scans of a grid sheet -> frames of the animation."""
 
 from __future__ import annotations
 
 import io
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import pymupdf
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
+
+from . import cutout
 
 Image.MAX_IMAGE_PIXELS = 400_000_000
 SCAN_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
+RASTER_DPI = 300
 
 
 class ScanInputError(Exception):
-    def __init__(self, problems: list[str]):
+    def __init__(self, problems: list[str], rasterizable: bool = False):
         super().__init__("\n".join(problems))
         self.problems = problems
+        # True when only "not a scan" pages (vector PDF...) are the problem: they could be rasterized instead
+        self.rasterizable = rasterizable
 
 
 @dataclass
 class PageRef:
-    """Une page de scan : une image seule, ou une page de PDF contenant une unique image."""
+    """One scanned page: an image file, or a PDF page holding a single image."""
     path: str
-    pdf_page: int | None = None   # None = fichier image
+    pdf_page: int | None = None   # None = image file
     xref: int = 0
-    rotation: int = 0   # rotation (/Rotate) déclarée par la page PDF
-    turn: int = 0       # quart(s) de tour choisi(s) par l'utilisateur, en degrés horaires (0/90/180/270)
+    rotation: int = 0             # /Rotate declared by the PDF page
+    turn: int = 0                 # user-chosen quarter turns, clockwise degrees (0/90/180/270)
+    raster_dpi: int = 0           # > 0: non-scan PDF page, rasterized at this resolution
 
     @property
     def label(self) -> str:
@@ -35,10 +42,14 @@ class PageRef:
         return name if self.pdf_page is None else f"{name} p.{self.pdf_page + 1}"
 
     def load(self) -> Image.Image:
-        """Charge l'image telle quelle (RGB), sans rééchantillonnage ; seules les rotations par quarts de tour sont appliquées."""
+        """Load the image as is (RGB), without resampling; only quarter turns are applied."""
         if self.pdf_page is None:
             with Image.open(self.path) as im:
                 im = ImageOps.exif_transpose(im).convert("RGB")
+        elif self.raster_dpi:
+            with pymupdf.open(self.path) as doc:
+                pix = doc[self.pdf_page].get_pixmap(dpi=self.raster_dpi, alpha=False)
+            im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
         else:
             with pymupdf.open(self.path) as doc:
                 info = doc.extract_image(self.xref)
@@ -47,79 +58,98 @@ class PageRef:
             if self.rotation:
                 im = im.rotate(-self.rotation, expand=True)
         if self.turn % 360:
-            im = im.rotate(-(self.turn % 360), expand=True)   # PIL tourne dans le sens anti-horaire
+            im = im.rotate(-(self.turn % 360), expand=True)   # PIL rotates counter-clockwise
         return im
 
 
-def _check_pdf(path: Path) -> tuple[list[PageRef], list[str]]:
-    pages, problems = [], []
+def _check_pdf(path: Path, rasterize: bool = False) -> tuple[list[PageRef], list[str], int]:
+    """Return (pages, problems, number of "content" problems that rasterizing would solve)."""
+    pages, problems, soft = [], [], 0
     try:
         doc = pymupdf.open(path)
-    except Exception as e:  # fichier corrompu, chiffré…
-        return [], [f"{path.name} : PDF illisible ({e})"]
+    except Exception as e:  # corrupt, encrypted...
+        return [], [f"{path.name}: unreadable PDF ({e})"], 0
     with doc:
         if doc.needs_pass:
-            return [], [f"{path.name} : PDF protégé par mot de passe"]
+            return [], [f"{path.name}: password-protected PDF"], 0
         for i, page in enumerate(doc):
             where = f"{path.name}, page {i + 1}"
             placed = page.get_image_info(xrefs=True)
+            problem = None
             if len(placed) != 1 or not placed[0].get("xref"):
-                problems.append(f"{where} : {len(placed)} image(s) au lieu d'une seule")
-                continue
-            extras = []
-            if page.get_text("text").strip():
-                extras.append("du texte")
-            if page.get_drawings():
-                extras.append("des tracés vectoriels")
-            if page.first_annot is not None:
-                extras.append("des annotations")
-            if extras:
-                problems.append(f"{where} : contient aussi {' et '.join(extras)}")
-                continue
-            pages.append(PageRef(str(path), i, placed[0]["xref"], page.rotation))
-    return pages, problems
+                problem = f"{len(placed)} image(s) instead of exactly one"
+            else:
+                extras = []
+                if page.get_text("text").strip():
+                    extras.append("text")
+                if page.get_drawings():
+                    extras.append("vector drawings")
+                if page.first_annot is not None:
+                    extras.append("annotations")
+                if extras:
+                    problem = f"also contains {' and '.join(extras)}"
+            if problem is None:
+                pages.append(PageRef(str(path), i, placed[0]["xref"], page.rotation))
+            elif rasterize:
+                pages.append(PageRef(str(path), i, raster_dpi=RASTER_DPI))
+            else:
+                problems.append(f"{where}: {problem}")
+                soft += 1
+    return pages, problems, soft
 
 
-def expand_inputs(files: list[str]) -> list[PageRef]:
-    """Transforme la liste de fichiers (PDF, images) en liste ordonnée de pages.
+def expand_inputs(files: list[str], rasterize: bool = False) -> list[PageRef]:
+    """Turn the list of files (PDF, images) into an ordered list of pages.
 
-    Un PDF n'est accepté que si chaque page contient exactement une image et rien d'autre.
-    Lève ScanInputError listant tous les problèmes.
+    A PDF is only accepted if every page holds exactly one image and nothing else.
+    With `rasterize=True`, pages that break this rule (vector PDF, a sheet generated by
+    Cellulo, a tablet export...) are rasterized at 300 dpi instead of being rejected.
+    Raises ScanInputError listing every problem.
     """
     pages: list[PageRef] = []
     problems: list[str] = []
+    soft_total = 0
     for f in files:
         p = Path(f)
         ext = p.suffix.lower()
         if ext == ".pdf":
-            ps, pb = _check_pdf(p)
+            ps, pb, soft = _check_pdf(p, rasterize)
             pages += ps
             problems += pb
+            soft_total += soft
         elif ext in SCAN_EXTS:
             pages.append(PageRef(str(p)))
         else:
-            problems.append(f"{p.name} : format non pris en charge")
+            problems.append(f"{p.name}: unsupported format")
     if not problems and not pages:
-        problems.append("Aucune page à traiter.")
+        problems.append("No page to process.")
     if problems:
-        raise ScanInputError(problems)
+        raise ScanInputError(problems, rasterizable=soft_total > 0 and soft_total == len(problems))
     return pages
 
 
-# --- Géométrie de la grille -------------------------------------------------
+# --- Grid geometry --------------------------------------------------------------
 
 @dataclass
 class Params:
     cols: int
     rows: int
-    ratio: float          # largeur / hauteur d'une case
-    inset: float = 0.02   # marge intérieure rognée, en fraction de la taille de la case
-    total: int = 0        # nombre d'images réellement utiles (0 = toutes)
+    ratio: float                 # width / height of a cell
+    inset: float = 0.02          # inner margin cropped away, as a fraction of the cell size
+    total: int = 0               # number of frames actually used (0 = all)
+    hide_numbers: bool = False   # paint over the number printed in the cell corner
+    number_pt: float = 8.0       # font size (pt) the numbers were printed with
+    bg_remove: bool = False      # make the paper transparent
+    bg_tol: float = 12.0         # tolerance, % of the 0-255 range
+    bg_soft: float = 8.0         # edge softness, %
+    paper: tuple | None = None   # paper colour; None = estimated for each cell
+    crop: bool = False           # crop all frames to the union of the subject boxes
+    crop_pad: float = 3.0        # padding around the subject, % of its size
 
 
 @dataclass
 class Grid:
-    """Grille posée sur une page : centre (px de l'image), angle (degrés, sens horaire), largeur de case (px)."""
+    """Grid laid on a page: centre (image px), angle (degrees, clockwise), cell width (px)."""
     cx: float
     cy: float
     angle: float
@@ -137,9 +167,9 @@ class Grid:
 
 
 def default_grid(img_w: int, img_h: int, p: Params, fill: float = 0.9) -> Grid:
-    """Grille de départ : celle qu'imprime Cellulo (A4, marges 10 mm) posée au centre de la page,
-    avec l'orientation de l'image ; sinon une grille remplissant 90 % de la page."""
-    from .sheet import SheetOptions, compute_layout   # import tardif : évite une dépendance circulaire
+    """Starting grid: the one Cellulo prints (A4, 10 mm margins) centred on the page, with the
+    image's orientation; otherwise a grid filling 90 % of the page."""
+    from .sheet import SheetOptions, compute_layout   # late import: avoids a circular dependency
     try:
         lay = compute_layout(SheetOptions(cols=p.cols, rows=p.rows,
                                           orientation="landscape" if img_w > img_h else "portrait"), p.ratio)
@@ -156,14 +186,14 @@ def local_to_image(g: Grid, x: float, y: float) -> tuple[float, float]:
 
 
 def cell_origin_local(g: Grid, p: Params, col: int, row: int) -> tuple[float, float]:
-    """Coin supérieur gauche de la case, dans le repère de la grille (origine = centre)."""
+    """Top-left corner of the cell, in the grid frame (origin = grid centre)."""
     ch = g.cell_w / p.ratio
     return (-p.cols * g.cell_w / 2 + col * g.cell_w,
             -p.rows * ch / 2 + row * ch)
 
 
 def crop_cell(img: Image.Image, g: Grid, p: Params, col: int, row: int) -> Image.Image:
-    """Découpe la case (col,row) redressée, à l'échelle du scan, en rognant la marge intérieure."""
+    """Cut cell (col,row) out, straightened, at scan resolution, minus the inner margin."""
     cw, ch = g.cell_w, g.cell_w / p.ratio
     ox, oy = cell_origin_local(g, p, col, row)
     ox += cw * p.inset
@@ -177,16 +207,53 @@ def crop_cell(img: Image.Image, g: Grid, p: Params, col: int, row: int) -> Image
                          resample=Image.BICUBIC, fillcolor=(255, 255, 255))
 
 
+@lru_cache(maxsize=64)
+def printed_cell_width_pt(cols: int, rows: int, ratio: float) -> float:
+    """Width in points of a cell on a Cellulo sheet (A4, default margins, automatic orientation)."""
+    from .sheet import SheetOptions, compute_layout
+    return compute_layout(SheetOptions(cols=cols, rows=rows), ratio).cw
+
+
+def _hide_number(rgb: Image.Image, g: Grid, p: Params, number: int, paper) -> None:
+    """Paint over the printed number (monospaced, top-left corner of the cell), in place."""
+    s = g.cell_w / printed_cell_width_pt(p.cols, p.rows, p.ratio)      # scan pixels per printed point
+    x1 = (0.25 + len(str(number)) * 0.6 * p.number_pt + 2.0) * s - g.cell_w * p.inset
+    y1 = (0.25 + p.number_pt * 1.05 + 2.0) * s - (g.cell_w / p.ratio) * p.inset
+    if x1 > 0 and y1 > 0:
+        ImageDraw.Draw(rgb).rectangle((0, 0, x1, y1), fill=tuple(paper))
+
+
+def _process_cell(img: Image.Image, g: Grid, p: Params, col: int, row: int, number: int | None):
+    """Return (rgb, rgba or None): the straightened cell, and its cut-out version when needed."""
+    rgb = crop_cell(img, g, p, col, row)
+    if not (p.hide_numbers or p.bg_remove or p.crop):
+        return rgb, None
+    paper = tuple(p.paper) if p.paper else cutout.estimate_paper(rgb)
+    if p.hide_numbers and number:
+        _hide_number(rgb, g, p, number, paper)
+    rgba = cutout.remove_background(rgb, paper, p.bg_tol, p.bg_soft) if (p.bg_remove or p.crop) else None
+    return rgb, rgba
+
+
+def process_cell(img: Image.Image, g: Grid, p: Params, col: int, row: int,
+                 number: int | None = None) -> Image.Image:
+    """One finished cell (without the final subject crop, which needs all the frames):
+    RGBA if the background is removed, RGB otherwise."""
+    rgb, rgba = _process_cell(img, g, p, col, row, number)
+    return rgba if (p.bg_remove and rgba is not None) else rgb
+
+
 def frame_total(n_pages: int, p: Params) -> int:
     cap = n_pages * p.cols * p.rows
     return min(p.total, cap) if p.total > 0 else cap
 
 
 def extract_all(pages: list[PageRef], grids: list[Grid], p: Params, progress=None) -> list[Image.Image]:
-    """Découpe toutes les cases utiles, dans l'ordre gauche->droite puis haut->bas, page après page."""
+    """Cut every useful cell, left->right then top->bottom, page after page."""
     total = frame_total(len(pages), p)
     per = p.cols * p.rows
-    frames: list[Image.Image] = []
+    rgbs: list[Image.Image] = []
+    rgbas: list[Image.Image | None] = []
     for pi, (ref, g) in enumerate(zip(pages, grids)):
         if pi * per >= total:
             break
@@ -195,8 +262,20 @@ def extract_all(pages: list[PageRef], grids: list[Grid], p: Params, progress=Non
             n = pi * per + k
             if n >= total:
                 break
-            frames.append(crop_cell(img, g, p, k % p.cols, k // p.cols))
+            rgb, rgba = _process_cell(img, g, p, k % p.cols, k // p.cols, n + 1)
+            rgbs.append(rgb)
+            rgbas.append(rgba)
         img.close()
         if progress:
             progress(pi + 1, len(pages))
+
+    box = None
+    if p.crop and rgbs:
+        box = cutout.subject_bbox([a for a in rgbas if a is not None])
+        if box:
+            box = cutout.padded(box, p.crop_pad, rgbs[0].size)
+    frames = []
+    for rgb, rgba in zip(rgbs, rgbas):
+        f = rgba if (p.bg_remove and rgba is not None) else rgb
+        frames.append(f.crop(box) if box else f)
     return frames

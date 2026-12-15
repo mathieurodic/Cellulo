@@ -1,7 +1,9 @@
-"""Séquence -> damier : choix de la source, réglages, aperçu en direct, export PDF."""
+"""Sequence (or blank frames) -> grid sheet: source, settings, live preview, PDF export and printing."""
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
@@ -11,17 +13,18 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDoubleSpinBo
                                QPushButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
 from .. import sheet, sources
+from . import common
 from .common import open_file, run_task
 
 
 class PixmapLabel(QLabel):
-    """Affiche un pixmap mis à l'échelle de la zone disponible, proportions conservées."""
+    """Shows a pixmap scaled to the available area, keeping its proportions."""
 
-    def __init__(self):
+    def __init__(self, min_size: QSize = QSize(240, 240)):
         super().__init__()
         self._pm: QPixmap | None = None
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setMinimumSize(QSize(240, 240))
+        self.setMinimumSize(min_size)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setStyleSheet("background:#3a3a3a; color:#ddd;")
 
@@ -44,9 +47,10 @@ class PixmapLabel(QLabel):
 class ColorButton(QPushButton):
     changed = Signal()
 
-    def __init__(self, rgb):
+    def __init__(self, rgb, title: str = "Colour"):
         super().__init__()
         self._rgb = tuple(rgb)
+        self._title = title
         self.setFixedWidth(70)
         self.clicked.connect(self._pick)
         self._paint()
@@ -63,7 +67,7 @@ class ColorButton(QPushButton):
         self.setStyleSheet(f"background: rgb({r},{g},{b}); border:1px solid #555; min-height:20px;")
 
     def _pick(self):
-        c = QColorDialog.getColor(QColor(*self._rgb), self, "Couleur de la grille")
+        c = QColorDialog.getColor(QColor(*self._rgb), self, self._title)
         if c.isValid():
             self._rgb = (c.red(), c.green(), c.blue())
             self._paint()
@@ -71,95 +75,121 @@ class ColorButton(QPushButton):
 
 
 class SheetPage(QWidget):
+    """Two flavours: from a source sequence (blank=False) or from empty cells (blank=True)."""
+
     back = Signal()
 
-    def __init__(self, settings: dict):
+    def __init__(self, settings: dict, blank: bool = False):
         super().__init__()
         self.settings = settings
-        self.opts = sheet.SheetOptions.from_dict(settings.get("sheet"))
+        self.blank = blank
+        self._key = "blank_sheet" if blank else "sheet"
+        self.opts = sheet.SheetOptions.from_dict(settings.get(self._key))
+        if blank and self._key not in settings:
+            self.opts.cols, self.opts.rows = 4, 2
         src = settings.get("sheet_source", {})
+        bl = settings.get("blank", {})
         self.seq: sources.Sequence | None = None
         self.src_path: Path | None = None
         self.page_idx = 0
         self._loading = False
+        self.print_fn = common.print_pdf          # replaceable (tests)
 
-        # --- panneau de gauche --------------------------------------------------
-        self.btn_dir = QPushButton("Dossier d'images…")
-        self.btn_file = QPushButton("Archive ou vidéo…")
-        self.lbl_src = QLabel("Aucune source choisie")
+        # --- left panel -----------------------------------------------------------------
+        self.btn_dir = QPushButton("Image folder…")
+        self.btn_file = QPushButton("Archive or video…")
+        self.lbl_src = QLabel("No source chosen")
         self.lbl_src.setWordWrap(True)
         self.sp_fps = QDoubleSpinBox()
         self.sp_fps.setRange(0.1, 120)
         self.sp_fps.setDecimals(2)
         self.sp_fps.setValue(float(src.get("fps", 8)))
-        self.sp_fps.setSuffix(" i/s")
-        self.sp_fps.setToolTip("Cadence d'extraction (vidéos uniquement)")
+        self.sp_fps.setSuffix(" fps")
+        self.sp_fps.setToolTip("Extraction rate (videos only)")
         self.sp_max = QSpinBox()
         self.sp_max.setRange(1, 5000)
         self.sp_max.setValue(int(src.get("max_images", 200)))
-        self.sp_max.setToolTip("Garde-fou : au-delà, la séquence est tronquée")
+        self.sp_max.setToolTip("Safety net: longer sequences are truncated")
 
-        g_src = QGroupBox("Source")
-        f = QFormLayout(g_src)
-        row = QHBoxLayout()
-        row.addWidget(self.btn_dir)
-        row.addWidget(self.btn_file)
-        f.addRow(row)
-        f.addRow(self.lbl_src)
-        f.addRow("Extraction vidéo", self.sp_fps)
-        f.addRow("Images max.", self.sp_max)
+        self.sp_count = QSpinBox()
+        self.sp_count.setRange(1, 2000)
+        self.sp_count.setValue(int(bl.get("count", 24)))
+        self.sp_ratio = QDoubleSpinBox()
+        self.sp_ratio.setRange(0.2, 6)
+        self.sp_ratio.setDecimals(3)
+        self.sp_ratio.setSingleStep(0.01)
+        self.sp_ratio.setValue(float(bl.get("ratio", 16 / 9)))
+        self.sp_ratio.setToolTip("Width / height of a cell (16:9 = 1.778, 4:3 = 1.333, 1:1 = 1)")
+
+        if blank:
+            g_src = QGroupBox("Frames")
+            f = QFormLayout(g_src)
+            f.addRow("Number of frames", self.sp_count)
+            f.addRow("Cell ratio (W/H)", self.sp_ratio)
+        else:
+            g_src = QGroupBox("Source")
+            f = QFormLayout(g_src)
+            row = QHBoxLayout()
+            row.addWidget(self.btn_dir)
+            row.addWidget(self.btn_file)
+            f.addRow(row)
+            f.addRow(self.lbl_src)
+            f.addRow("Video extraction", self.sp_fps)
+            f.addRow("Max. images", self.sp_max)
 
         self.sp_cols = QSpinBox()
         self.sp_cols.setRange(1, 30)
         self.sp_rows = QSpinBox()
         self.sp_rows.setRange(1, 30)
-        self.color = ColorButton(self.opts.color)
+        self.color = ColorButton(self.opts.color, "Grid colour")
         self.sp_lw = QDoubleSpinBox()
         self.sp_lw.setRange(0.1, 5)
         self.sp_lw.setSingleStep(0.1)
         self.sp_lw.setSuffix(" pt")
-        g_grid = QGroupBox("Grille")
+        g_grid = QGroupBox("Grid")
         f = QFormLayout(g_grid)
         row = QHBoxLayout()
         row.addWidget(self.sp_cols)
         row.addWidget(QLabel("×"))
         row.addWidget(self.sp_rows)
-        f.addRow("Colonnes × lignes", row)
-        f.addRow("Couleur", self.color)
-        f.addRow("Épaisseur", self.sp_lw)
+        f.addRow("Columns × rows", row)
+        f.addRow("Colour", self.color)
+        f.addRow("Line width", self.sp_lw)
 
-        self.chk_num = QCheckBox("Numéroter les cases")
+        self.chk_num = QCheckBox("Number the cells")
         self.sp_font = QDoubleSpinBox()
         self.sp_font.setRange(3, 40)
         self.sp_font.setSuffix(" pt")
-        self.sp_font.setToolTip("Police à chasse fixe, coin supérieur gauche de la case")
-        g_num = QGroupBox("Numéros")
+        self.sp_font.setToolTip("Monospaced font, top-left corner of the cell")
+        g_num = QGroupBox("Numbers")
         f = QFormLayout(g_num)
         f.addRow(self.chk_num)
-        f.addRow("Taille de police", self.sp_font)
+        f.addRow("Font size", self.sp_font)
 
         self.cb_paper = QComboBox()
         self.cb_paper.addItems(list(sheet.PAPERS_MM))
         self.cb_orient = QComboBox()
-        for label, val in (("Automatique", "auto"), ("Portrait", "portrait"), ("Paysage", "landscape")):
+        for label, val in (("Automatic", "auto"), ("Portrait", "portrait"), ("Landscape", "landscape")):
             self.cb_orient.addItem(label, val)
         self.sp_margin = QDoubleSpinBox()
         self.sp_margin.setRange(0, 50)
         self.sp_margin.setSuffix(" mm")
-        self.chk_footer = QCheckBox("Réglages en pied de page")
-        self.chk_footer.setToolTip("Inscrit « colonnes×lignes, ratio » sous la grille : utile pour le rescan")
+        self.chk_footer = QCheckBox("Settings in the footer")
+        self.chk_footer.setToolTip("Prints \"columns×rows, ratio\" under the grid: handy when re-scanning")
         g_page = QGroupBox("Page")
         f = QFormLayout(g_page)
         f.addRow("Format", self.cb_paper)
         f.addRow("Orientation", self.cb_orient)
-        f.addRow("Marges", self.sp_margin)
+        f.addRow("Margins", self.sp_margin)
         f.addRow(self.chk_footer)
 
         self.lbl_info = QLabel("")
         self.lbl_info.setWordWrap(True)
-        self.btn_pdf = QPushButton("Générer le PDF…")
+        self.btn_pdf = QPushButton("Generate PDF…")
         self.btn_pdf.setDefault(True)
-        self.btn_back = QPushButton("← Accueil")
+        self.btn_print = QPushButton("Print…")
+        self.btn_print.setToolTip("Generates a temporary PDF, then prints exactly that PDF")
+        self.btn_back = QPushButton("← Home")
 
         left = QVBoxLayout()
         for w in (g_src, g_grid, g_num, g_page):
@@ -167,12 +197,13 @@ class SheetPage(QWidget):
         left.addWidget(self.lbl_info)
         left.addStretch(1)
         left.addWidget(self.btn_pdf)
+        left.addWidget(self.btn_print)
         left.addWidget(self.btn_back)
         left_w = QWidget()
         left_w.setLayout(left)
         left_w.setFixedWidth(300)
 
-        # --- aperçu ----------------------------------------------------------------
+        # --- preview -----------------------------------------------------------------------
         self.preview = PixmapLabel()
         self.btn_prev = QPushButton("◀")
         self.btn_next = QPushButton("▶")
@@ -194,13 +225,14 @@ class SheetPage(QWidget):
 
         self._set_controls_from_opts()
 
-        # --- signaux -----------------------------------------------------------------
+        # --- signals --------------------------------------------------------------------------
         self.render_timer = QTimer(self, singleShot=True, interval=120)
         self.render_timer.timeout.connect(self._render)
         self.reload_timer = QTimer(self, singleShot=True, interval=700)
         self.reload_timer.timeout.connect(self._reload)
 
-        for w in (self.sp_cols, self.sp_rows, self.sp_lw, self.sp_font, self.sp_margin):
+        for w in (self.sp_cols, self.sp_rows, self.sp_lw, self.sp_font, self.sp_margin,
+                  self.sp_count, self.sp_ratio):
             w.valueChanged.connect(self._opts_changed)
         for w in (self.chk_num, self.chk_footer):
             w.toggled.connect(self._opts_changed)
@@ -214,10 +246,24 @@ class SheetPage(QWidget):
         self.btn_prev.clicked.connect(lambda: self._goto(self.page_idx - 1))
         self.btn_next.clicked.connect(lambda: self._goto(self.page_idx + 1))
         self.btn_pdf.clicked.connect(self._generate)
+        self.btn_print.clicked.connect(self._print)
         self.btn_back.clicked.connect(self.back.emit)
         self._update_info()
+        self._render()
 
-    # --- réglages ---------------------------------------------------------------------
+    # --- what is on the sheet -------------------------------------------------------------------
+    def _frames(self) -> list:
+        if self.blank:
+            return [None] * self.sp_count.value()
+        return list(self.seq.frames) if self.seq else []
+
+    def _ratio(self) -> float:
+        return self.sp_ratio.value() if self.blank else (self.seq.ratio if self.seq else 16 / 9)
+
+    def _ready(self) -> bool:
+        return self.blank or self.seq is not None
+
+    # --- settings ---------------------------------------------------------------------------------
     def _set_controls_from_opts(self):
         o = self.opts
         widgets = (self.sp_cols, self.sp_rows, self.sp_lw, self.sp_font, self.sp_margin,
@@ -261,20 +307,23 @@ class SheetPage(QWidget):
 
     def save_settings(self):
         self._read_opts()
-        self.settings["sheet"] = self.opts.to_dict()
-        self.settings["sheet_source"] = {"fps": self.sp_fps.value(), "max_images": self.sp_max.value()}
+        self.settings[self._key] = self.opts.to_dict()
+        if self.blank:
+            self.settings["blank"] = {"count": self.sp_count.value(), "ratio": self.sp_ratio.value()}
+        else:
+            self.settings["sheet_source"] = {"fps": self.sp_fps.value(), "max_images": self.sp_max.value()}
 
-    # --- source ------------------------------------------------------------------------
+    # --- source -----------------------------------------------------------------------------------
     def _choose_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "Dossier d'images", self.settings.get("last_dir", ""))
+        d = QFileDialog.getExistingDirectory(self, "Image folder", self.settings.get("last_dir", ""))
         if d:
             self._set_source(Path(d))
 
     def _choose_file(self):
         f, _ = QFileDialog.getOpenFileName(
-            self, "Archive ou vidéo", self.settings.get("last_dir", ""),
-            "Archives et vidéos (*.zip *.cbz *.tar *.tar.gz *.tgz *.tar.bz2 *.tar.xz "
-            "*.mp4 *.mkv *.avi *.mov *.webm *.m4v *.gif *.mpg *.mpeg);;Tous les fichiers (*)")
+            self, "Archive or video", self.settings.get("last_dir", ""),
+            "Archives and videos (*.zip *.cbz *.tar *.tar.gz *.tgz *.tar.bz2 *.tar.xz "
+            "*.mp4 *.mkv *.avi *.mov *.webm *.m4v *.gif *.mpg *.mpeg);;All files (*)")
         if f:
             self._set_source(Path(f))
 
@@ -295,36 +344,38 @@ class SheetPage(QWidget):
                 self.seq.cleanup()
             self.seq = seq
             self.page_idx = 0
-            self.lbl_src.setText(f"{seq.description}\n{len(seq.frames)} image(s), "
-                                 f"ratio {seq.ratio:.3f}")
+            self.lbl_src.setText(f"{seq.description}\n{len(seq.frames)} image(s), ratio {seq.ratio:.3f}")
             self._update_info()
             self._render()
 
-        w = run_task(self, "Chargement de la séquence…",
+        w = run_task(self, "Loading the sequence…",
                      lambda progress: sources.load_sequence(path, fps, mx, progress), done)
         w.failed.connect(lambda msg: setattr(self, "_loading", False))
 
     def _update_info(self):
-        if not self.seq:
-            self.lbl_info.setText("Choisissez un dossier, une archive ou une vidéo.")
-            self.btn_pdf.setEnabled(False)
-            self.btn_prev.setEnabled(False)
-            self.btn_next.setEnabled(False)
+        if not self._ready():
+            self.lbl_info.setText("Choose an image folder, an archive or a video.")
+            for b in (self.btn_pdf, self.btn_print, self.btn_prev, self.btn_next):
+                b.setEnabled(False)
             self.lbl_page.setText("")
             return
-        o, n = self.opts, len(self.seq.frames)
+        o, n = self.opts, len(self._frames())
         pages = sheet.pages_needed(n, o)
-        text = f"{n} image(s) → {pages} page(s) de {o.cols}×{o.rows}."
+        text = f"{n} frame(s) → {pages} page(s) of {o.cols}×{o.rows}."
+        unused = pages * o.per_page - n
+        if unused:
+            text += f"\n{unused} unused cell(s) will be crossed out."
         try:
-            lay = sheet.compute_layout(o, self.seq.ratio)
-            text += f"\nCase : {lay.cw / sheet.MM:.0f} × {lay.ch / sheet.MM:.0f} mm ({lay.orientation})."
+            lay = sheet.compute_layout(o, self._ratio())
+            text += f"\nCell: {lay.cw / sheet.MM:.0f} × {lay.ch / sheet.MM:.0f} mm ({lay.orientation})."
         except ValueError as e:
             text += f"\n{e}"
-        if self.seq.truncated:
-            text += (f"\n⚠ Séquence tronquée à {n} images (limite « Images max. »). "
-                     "Augmentez-la ou baissez les i/s d'extraction.")
+        if not self.blank and self.seq and self.seq.truncated:
+            text += (f"\n⚠ Sequence truncated to {n} images (\"Max. images\" limit). "
+                     "Raise it, or lower the extraction fps.")
         self.lbl_info.setText(text)
         self.btn_pdf.setEnabled(True)
+        self.btn_print.setEnabled(True)
         self.page_idx = min(self.page_idx, max(0, pages - 1))
         self.lbl_page.setText(f"Page {self.page_idx + 1} / {pages}")
         self.btn_prev.setEnabled(self.page_idx > 0)
@@ -336,11 +387,11 @@ class SheetPage(QWidget):
         self._render()
 
     def _render(self):
-        if not self.seq:
+        if not self._ready():
             self.preview.set_pixmap(None)
             return
         try:
-            png = sheet.render_page_png(self.seq.frames, self.opts, self.seq.ratio, self.page_idx)
+            png = sheet.render_page_png(self._frames(), self.opts, self._ratio(), self.page_idx)
         except ValueError as e:
             self.preview.set_pixmap(None)
             self.preview.setText(str(e))
@@ -349,25 +400,54 @@ class SheetPage(QWidget):
         pm.loadFromData(png)
         self.preview.set_pixmap(pm)
 
-    # --- export ------------------------------------------------------------------------
+    # --- export and printing -------------------------------------------------------------------------
+    def _snapshot(self):
+        """Everything needed to build the PDF, copied so the UI can keep changing meanwhile."""
+        return (self._frames(), sheet.SheetOptions.from_dict(self.opts.to_dict()), self._ratio())
+
     def _generate(self):
-        if not self.seq:
+        if not self._ready():
             return
-        default = str(Path(self.settings.get("last_out_dir", Path.home()))
-                      / f"{self.src_path.stem}-damier.pdf")
-        out, _ = QFileDialog.getSaveFileName(self, "Enregistrer le damier", default, "PDF (*.pdf)")
+        stem = "blank-sheet" if self.blank else f"{self.src_path.stem}-sheet"
+        default = str(Path(self.settings.get("last_out_dir", Path.home())) / f"{stem}.pdf")
+        out, _ = QFileDialog.getSaveFileName(self, "Save the sheet", default, "PDF (*.pdf)")
         if not out:
             return
         if not out.lower().endswith(".pdf"):
             out += ".pdf"
         self.settings["last_out_dir"] = str(Path(out).parent)
-        frames, opts, ratio = list(self.seq.frames), sheet.SheetOptions.from_dict(self.opts.to_dict()), self.seq.ratio
+        frames, opts, ratio = self._snapshot()
+        run_task(self, "Generating the PDF…",
+                 lambda progress: sheet.build_pdf(frames, opts, ratio, Path(out), progress),
+                 lambda n_pages: open_file(out), cancellable=True)
 
-        def done(n_pages):
-            open_file(out)
+    def _print(self):
+        """Build a temporary PDF, then print that very file, so paper = PDF."""
+        if not self._ready():
+            return
+        fd, tmp = tempfile.mkstemp(prefix="cellulo-print-", suffix=".pdf")
+        os.close(fd)
+        frames, opts, ratio = self._snapshot()
 
-        run_task(self, "Génération du PDF…", lambda progress: sheet.build_pdf(
-            frames, opts, ratio, Path(out), progress), done, cancellable=True)
+        def done(_):
+            try:
+                self.print_fn(self, tmp)
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+        def failed_cleanup(_msg):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+        w = run_task(self, "Preparing the PDF to print…",
+                     lambda progress: sheet.build_pdf(frames, opts, ratio, Path(tmp), progress),
+                     done, cancellable=True)
+        w.failed.connect(failed_cleanup)
 
     def cleanup(self):
         if self.seq:

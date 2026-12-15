@@ -1,4 +1,4 @@
-"""Appels à FFmpeg / FFprobe (extraction d'images, encodage)."""
+"""FFmpeg / FFprobe calls (frame extraction, encoding)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from functools import lru_cache
 from pathlib import Path
 
 from PIL import Image
+
+from .cutout import flatten
 
 
 class FFmpegError(RuntimeError):
@@ -24,9 +26,9 @@ def _run(cmd: list[str]) -> str:
     try:
         r = subprocess.run(cmd, check=True, capture_output=True, text=True)
     except FileNotFoundError:
-        raise FFmpegError("FFmpeg est introuvable : installez-le (ex. `sudo apt install ffmpeg`).")
+        raise FFmpegError("FFmpeg was not found: please install it (e.g. `sudo apt install ffmpeg`).")
     except subprocess.CalledProcessError as e:
-        raise FFmpegError((e.stderr or "").strip()[-800:] or "FFmpeg a échoué.")
+        raise FFmpegError((e.stderr or "").strip()[-800:] or "FFmpeg failed.")
     return r.stdout
 
 
@@ -47,7 +49,7 @@ def _rate(s: str | None) -> float | None:
 
 
 def probe(path: Path) -> dict:
-    """Renvoie {width, height, fps, duration} (valeurs None si inconnues)."""
+    """Return {width, height, fps, duration} (None for unknown values)."""
     out = _run([
         "ffprobe", "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=width,height,avg_frame_rate,duration:format=duration",
@@ -56,7 +58,7 @@ def probe(path: Path) -> dict:
     d = json.loads(out or "{}")
     streams = d.get("streams") or []
     if not streams:
-        raise FFmpegError("Aucune piste vidéo dans ce fichier.")
+        raise FFmpegError("No video stream in this file.")
     s = streams[0]
     return {
         "width": s.get("width"),
@@ -67,7 +69,7 @@ def probe(path: Path) -> dict:
 
 
 def extract_frames(video: Path, outdir: Path, fps: float, limit: int) -> list[Path]:
-    """Extrait au plus `limit` images PNG à `fps` images/s (fps <= 0 : cadence native)."""
+    """Extract at most `limit` PNG frames at `fps` frames/s (fps <= 0: native rate)."""
     outdir.mkdir(parents=True, exist_ok=True)
     cmd = ["ffmpeg", "-v", "error", "-y", "-i", str(video)]
     if fps and fps > 0:
@@ -85,11 +87,12 @@ def _has_encoder(name: str) -> bool:
         return False
 
 
+# key -> (label, extension, supports transparency)
 FORMATS = {
-    "mp4": ("MP4 (H.264)", ".mp4"),
-    "gif": ("GIF animé", ".gif"),
-    "webm": ("WebM (VP9)", ".webm"),
-    "png": ("Suite d'images PNG", ""),
+    "mp4": ("MP4 (H.264)", ".mp4", False),
+    "gif": ("Animated GIF", ".gif", True),
+    "webm": ("WebM (VP9)", ".webm", True),
+    "png": ("PNG image sequence", "", True),
 }
 
 
@@ -107,10 +110,19 @@ def write_frames(frames: list[Image.Image], outdir: Path, pattern: str = "frame_
 
 
 def encode_frames(frames: list[Image.Image], out: Path, fmt: str, fps: float,
-                  loop: bool = True, progress=None) -> None:
-    """Encode des images PIL (toutes de même taille) en `fmt` : mp4, gif ou webm."""
+                  loop: bool = True, background=(255, 255, 255), progress=None) -> None:
+    """Encode PIL frames (all the same size) as mp4, gif or webm.
+
+    RGBA frames keep their transparency in gif and webm; mp4 has no alpha channel,
+    so frames are flattened onto `background` (an RGB tuple, or "checker" -> white).
+    """
     if not frames:
-        raise FFmpegError("Aucune image à encoder.")
+        raise FFmpegError("No frames to encode.")
+    has_alpha = any(f.mode == "RGBA" for f in frames)
+    if fmt == "mp4" and has_alpha:
+        bg = (255, 255, 255) if background == "checker" else background
+        frames = [flatten(f, bg) for f in frames]
+        has_alpha = False
     with tempfile.TemporaryDirectory(prefix="cellulo-enc-") as tmp:
         tmpdir = Path(tmp)
         write_frames(frames, tmpdir, "{:06d}.png", progress)
@@ -123,11 +135,17 @@ def encode_frames(frames: list[Image.Image], out: Path, fmt: str, fps: float,
                 codec = ["-c:v", "mpeg4", "-q:v", "2"]
             cmd = src + ["-vf", even] + codec + ["-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)]
         elif fmt == "webm":
+            pix = "yuva420p" if has_alpha else "yuv420p"
             cmd = src + ["-vf", even, "-c:v", "libvpx-vp9", "-crf", "28", "-b:v", "0",
-                         "-pix_fmt", "yuv420p", str(out)]
+                         "-pix_fmt", pix, "-auto-alt-ref", "0", str(out)]
         elif fmt == "gif":
-            vf = "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse"
-            cmd = src + ["-vf", vf, "-loop", "0" if loop else "-1", str(out)]
+            if has_alpha:
+                vf = ("split[a][b];[a]palettegen=reserve_transparent=1[p];"
+                      "[b][p]paletteuse=alpha_threshold=128")
+                cmd = src + ["-vf", vf, "-gifflags", "-transdiff", "-loop", "0" if loop else "-1", str(out)]
+            else:
+                vf = "split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse"
+                cmd = src + ["-vf", vf, "-loop", "0" if loop else "-1", str(out)]
         else:
-            raise FFmpegError(f"Format inconnu : {fmt}")
+            raise FFmpegError(f"Unknown format: {fmt}")
         _run(cmd)
